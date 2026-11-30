@@ -32,11 +32,11 @@
 //	                    servers are added to the interaction's tools, which
 //	                    the Gemini API calls (stdio servers are skipped)
 //	AX_SESSION_ID       optional spec.sessionId; when non-empty,
-//	                    the last interaction ID is kept in
+//	                    previous_interaction_id is kept in
 //	                    <workspace>/.ax/sessions/<id> so follow-up turns
-//	                    continue from previous_interaction_id. The remote
-//	                    self-hosted environment is deleted at the end of each
-//	                    turn (kept only while suspended mid-interaction).
+//	                    continue the session. The remote self-hosted
+//	                    environment is deleted at the end of each turn (kept
+//	                    only while suspended mid-interaction).
 //	AX_OUTPUT_FILE      optional path the agent's final answer is written to
 //	                    (<workspace>/.ax/output by default)
 //	cwd                 the task's workspace; the tools' root and working dir
@@ -323,13 +323,13 @@ func (cfg config) input(goal string) any {
 }
 
 // state is durable per-task (or per-session) state on the workspace volume:
-// the environment, the interaction in flight, and the last finished one.
+// the environment, the interaction in flight, and the previous finished one.
 type state struct {
 	path string
 
-	Environment       *environment `json:"environment,omitempty"`
-	Pending           *pending     `json:"pending,omitempty"`
-	LastInteractionID string       `json:"last_interaction_id,omitempty"`
+	Environment           *environment `json:"environment,omitempty"`
+	Pending               *pending     `json:"pending,omitempty"`
+	PreviousInteractionID string       `json:"previous_interaction_id,omitempty"`
 	// Done is the digest of the last input that finished successfully. A
 	// harness run as spec.commands is relaunched on every resume, even
 	// after it succeeded; a relaunch for the same input then does nothing.
@@ -359,6 +359,17 @@ func loadState(dir string) (*state, error) {
 	}
 	if err := json.Unmarshal(b, s); err != nil {
 		return nil, fmt.Errorf("%s: %w", s.path, err)
+	}
+	// Read legacy state files written before last_interaction_id was renamed
+	// to previous_interaction_id; save() writes only previous_interaction_id.
+	if s.PreviousInteractionID == "" {
+		var legacy struct {
+			LastInteractionID string `json:"last_interaction_id"`
+		}
+		if err := json.Unmarshal(b, &legacy); err != nil {
+			return nil, fmt.Errorf("%s: %w", s.path, err)
+		}
+		s.PreviousInteractionID = legacy.LastInteractionID
 	}
 	return s, nil
 }
@@ -494,10 +505,11 @@ func (h *harness) run(ctx context.Context) (int, error) {
 	for k, v := range cfg.Request {
 		request[k] = v
 	}
-	// Later turns of a session continue from the session's last interaction
-	// unless spec.config.previousInteractionId was explicitly specified.
-	if _, explicit := request["previous_interaction_id"]; !explicit && sessionID != "" && st.LastInteractionID != "" {
-		request["previous_interaction_id"] = st.LastInteractionID
+	// Later turns of a session continue from the session's previous
+	// interaction unless spec.config.previousInteractionId was explicitly
+	// specified.
+	if _, explicit := request["previous_interaction_id"]; !explicit && sessionID != "" && st.PreviousInteractionID != "" {
+		request["previous_interaction_id"] = st.PreviousInteractionID
 	}
 	var deadline time.Time
 	if cfg.Timeout != "" {
@@ -539,7 +551,7 @@ func (h *harness) run(ctx context.Context) (int, error) {
 		h.finish(api, st, sessionID)
 		return 1, errors.New(it.errorText())
 	}
-	st.LastInteractionID = it.ID
+	st.PreviousInteractionID = it.ID
 
 	text := it.answer()
 	if text != "" && !strings.HasSuffix(text, "\n") {
@@ -639,8 +651,8 @@ func (h *harness) applyMCP(cfg *config) error {
 
 // finish deletes the task's remote self-hosted environment so neither one-off
 // tasks nor multi-turn sessions leak remote environments or leave environment
-// keys parked on disk. For sessions, it keeps last_interaction_id on disk so
-// follow-up turns continue from previous_interaction_id.
+// keys parked on disk. For sessions, it keeps previous_interaction_id on disk
+// so follow-up turns continue the session.
 func (h *harness) finish(api *client, st *state, sessionID string) {
 	if st.Environment != nil {
 		dctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
@@ -655,9 +667,9 @@ func (h *harness) finish(api *client, st *state, sessionID string) {
 		Done: st.Done,
 	}
 	if sessionID != "" {
-		next.LastInteractionID = st.LastInteractionID
+		next.PreviousInteractionID = st.PreviousInteractionID
 	}
-	if next.Done == "" && next.LastInteractionID == "" {
+	if next.Done == "" && next.PreviousInteractionID == "" {
 		if err := st.remove(); err != nil {
 			h.logf("%v", err)
 		}

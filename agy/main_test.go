@@ -446,8 +446,22 @@ func TestSession(t *testing.T) {
 	}
 	path := filepath.Join(e.ws, ".ax", "sessions", "sess-1", stateFile)
 	st, err := loadState(filepath.Dir(path))
-	if err != nil || st.LastInteractionID != "int2" || st.Pending != nil || st.Environment != nil {
-		t.Errorf("state %+v err %v; want LastInteractionID=int2, Pending=nil, Environment=nil", st, err)
+	if err != nil || st.PreviousInteractionID != "int2" || st.Pending != nil || st.Environment != nil {
+		t.Errorf("state %+v err %v; want PreviousInteractionID=int2, Pending=nil, Environment=nil", st, err)
+	}
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read state file: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(rawBytes, &raw); err != nil {
+		t.Fatalf("unmarshal state file: %v", err)
+	}
+	if raw["previous_interaction_id"] != "int2" {
+		t.Errorf("state JSON previous_interaction_id = %v, want int2", raw["previous_interaction_id"])
+	}
+	if _, ok := raw["last_interaction_id"]; ok {
+		t.Errorf("state JSON unexpectedly contains legacy last_interaction_id key: %s", rawBytes)
 	}
 	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
 		t.Errorf("state mode %v, want 0600", fi.Mode().Perm())
@@ -662,6 +676,56 @@ func TestSessionPreservesExplicitPreviousInteractionID(t *testing.T) {
 	}
 }
 
+func TestSessionLegacyLastInteractionIDFallback(t *testing.T) {
+	t.Run("reads_legacy_and_rewrites_previous_interaction_id", func(t *testing.T) {
+		e := newEnv(t)
+		sessDir := filepath.Join(e.ws, ".ax", "sessions", "sess-legacy")
+		if err := os.MkdirAll(sessDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(sessDir, stateFile)
+		if err := os.WriteFile(path, []byte(`{"last_interaction_id":"int-old","done":"old-digest"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, stderr := e.run("follow up", "{}", "AX_SESSION_ID=sess-legacy"); code != 0 {
+			t.Fatalf("code=%d stderr=%s", code, stderr)
+		}
+		posts := interactionPosts(e.api.entries())
+		if len(posts) != 1 || posts[0]["previous_interaction_id"] != "int-old" {
+			t.Fatalf("posts = %v, want previous_interaction_id=int-old", posts)
+		}
+		rawBytes, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read state file: %v", err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(rawBytes, &raw); err != nil {
+			t.Fatalf("unmarshal state file: %v", err)
+		}
+		if raw["previous_interaction_id"] != "int1" {
+			t.Errorf("state JSON previous_interaction_id = %v, want int1", raw["previous_interaction_id"])
+		}
+		if _, ok := raw["last_interaction_id"]; ok {
+			t.Errorf("state JSON unexpectedly kept legacy last_interaction_id: %s", rawBytes)
+		}
+	})
+
+	t.Run("previous_interaction_id_takes_precedence", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, stateFile)
+		if err := os.WriteFile(path, []byte(`{"previous_interaction_id":"int-new","last_interaction_id":"int-old"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st, err := loadState(dir)
+		if err != nil {
+			t.Fatalf("loadState: %v", err)
+		}
+		if st.PreviousInteractionID != "int-new" {
+			t.Errorf("PreviousInteractionID = %q, want int-new", st.PreviousInteractionID)
+		}
+	})
+}
+
 func TestRequiresActionClearsPendingAndDeletesEnv(t *testing.T) {
 	t.Run("one_off", func(t *testing.T) {
 		e := newEnv(t)
@@ -688,7 +752,7 @@ func TestRequiresActionClearsPendingAndDeletesEnv(t *testing.T) {
 
 	t.Run("session_deletes_env_and_clears_pending", func(t *testing.T) {
 		e := newEnv(t)
-		// First turn succeeds to populate LastInteractionID, then second turn hits requires_action.
+		// First turn succeeds to populate PreviousInteractionID, then second turn hits requires_action.
 		if code, _, stderr := e.run("turn one", "{}", "AX_SESSION_ID=sess-ra"); code != 0 {
 			t.Fatalf("turn one: code=%d stderr=%s", code, stderr)
 		}
@@ -712,8 +776,8 @@ func TestRequiresActionClearsPendingAndDeletesEnv(t *testing.T) {
 		if st.Pending != nil || st.Environment != nil {
 			t.Fatalf("expected Pending and Environment cleared after requires_action cancel, got %+v", st)
 		}
-		if st.LastInteractionID != "int1" {
-			t.Fatalf("expected prior LastInteractionID int1 preserved, got %q", st.LastInteractionID)
+		if st.PreviousInteractionID != "int1" {
+			t.Fatalf("expected prior PreviousInteractionID int1 preserved, got %q", st.PreviousInteractionID)
 		}
 	})
 }
